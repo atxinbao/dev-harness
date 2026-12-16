@@ -267,7 +267,9 @@ def _load_verdict_history(
     if explicit_history:
         for raw in explicit_history:
             p = Path(raw).resolve()
-            if p != verdict_path.resolve() and p.is_file():
+            if not p.is_file():
+                raise FileNotFoundError(f"Explicit verdict history file not found: {raw}")
+            if p != verdict_path.resolve():
                 history.append(_load_json(p))
         history.sort(key=lambda item: int(item.get("round") or 0))
         return history
@@ -280,13 +282,12 @@ def _load_verdict_history(
 
 
 def _blocking_findings(verdict: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = verdict.get("findings")
-    if not isinstance(raw, list):
+    if "findings" not in verdict:
         return []
-    return [
-        item for item in raw
-        if isinstance(item, dict) and str(item.get("severity") or "").strip().upper() in {"P0", "P1", "P2"}
-    ]
+    raw = verdict.get("findings")
+    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
+        raise ValueError("verdict.findings must be a list of objects")
+    return [item for item in raw if str(item.get("severity") or "").strip().upper() in {"P0", "P1", "P2"}]
 
 
 def _finding_sig(finding: dict[str, Any]) -> tuple[str, str, str]:
@@ -352,6 +353,15 @@ def evaluate_gate(
             "defects": [{"code": "INVALID_GIT_REF", "detail": f"Cannot resolve base={raw_base!r} or head={head_ref!r}"}],
         }
 
+    rc_anc, _, _ = _run_git(resolved_root, "merge-base", "--is-ancestor", base_sha, head_sha)
+    if rc_anc != 0:
+        return {
+            "ok": False, "status": "REJECTED", "route_to": "DEVELOPER",
+            "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
+            "base_sha": base_sha, "head_sha": head_sha, "changed_files": [],
+            "defects": [{"code": "BASE_NOT_ANCESTOR", "detail": f"base_sha {base_sha} is not an ancestor of {head_sha}"}],
+        }
+
     rc_st, st_out, _ = _run_git(resolved_root, "status", "--porcelain", "--untracked-files=no")
     if rc_st != 0 or st_out.strip():
         defects.append({"code": "DIRTY_WORKTREE", "detail": "Tracked working-tree has uncommitted changes"})
@@ -359,7 +369,7 @@ def evaluate_gate(
     if rc_ut != 0 or ut_out.strip():
         defects.append({"code": "UNTRACKED_FILES", "detail": "Unignored untracked files exist"})
 
-    rc_df, df_out, _ = _run_git(resolved_root, "diff", "--name-only", f"{base_sha}..{head_sha}")
+    rc_df, df_out, _ = _run_git(resolved_root, "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", f"{base_sha}..{head_sha}")
     if rc_df != 0:
         return {"ok": False, "status": "BLOCKED", "route_to": "ARCHITECT", "defects": [{"code": "GIT_DIFF_FAILED", "detail": "git diff failed"}]}
     changed_files = sorted(line.strip() for line in df_out.splitlines() if line.strip())
@@ -401,7 +411,7 @@ def evaluate_gate(
         redlines.append("redline_paths:" + ",".join(redline_hits))
     regexes = [re.compile(r) for r in (cfg.get("forbidden_diff_regexes") or ()) if isinstance(r, str) and r]
     if regexes and changed_files:
-        rc_d, diff_txt, _ = _run_git(resolved_root, "diff", "-U0", f"{base_sha}..{head_sha}", "--", *changed_files)
+        rc_d, diff_txt, _ = _run_git(resolved_root, "-c", "core.quotePath=false", "diff", "--no-renames", "-U0", f"{base_sha}..{head_sha}", "--", *changed_files)
         if rc_d == 0:
             for line in diff_txt.splitlines():
                 if line.startswith("+") and not line.startswith("+++ "):
@@ -456,6 +466,22 @@ def evaluate_gate(
     scope_check = verdict.get("scope_check") if isinstance(verdict.get("scope_check"), dict) else {}
     if scope_check.get("allowed_files_only") is not True:
         defects.append({"code": "VERDICT_SCOPE_FAILED", "detail": "scope_check.allowed_files_only is not true"})
+    if scope_check.get("docs_and_changelog_synced") is False:
+        defects.append({"code": "VERDICT_DOCS_NOT_SYNCED", "detail": "scope_check.docs_and_changelog_synced is false"})
+    if scope_check.get("module_line_limit_ok") is False:
+        defects.append({"code": "VERDICT_LINE_LIMIT_FAILED", "detail": "scope_check.module_line_limit_ok is false"})
+    if scope_check.get("redline_triggered") is True and spec.get("owner_redline_approved") is not True:
+        defects.append({"code": "REDLINE_TRIGGERED", "detail": "Verdict reported redline_triggered=true"})
+    try:
+        blocking = _blocking_findings(verdict)
+    except ValueError as exc:
+        defects.append({"code": "INVALID_VERDICT_FINDINGS", "detail": str(exc)})
+        blocking = []
+    try:
+        history = _load_verdict_history(verdict_path, verdict, verdict_history)
+    except FileNotFoundError as exc:
+        defects.append({"code": "MISSING_VERDICT_HISTORY", "detail": str(exc)})
+        history = []
     if defects:
         return {
             "ok": False, "status": "BLOCKED", "route_to": "REVIEWER",
@@ -465,8 +491,6 @@ def evaluate_gate(
 
     verdict_status = str(verdict.get("verdict") or "").strip().upper()
     current_round = int(verdict.get("round") or 1)
-    blocking = _blocking_findings(verdict)
-    history = _load_verdict_history(verdict_path, verdict, verdict_history)
 
     if blocking or verdict_status != "PASS_SCOPED":
         if verdict_status == "BLOCKED_ESCALATE" or current_round >= 3:
@@ -548,7 +572,7 @@ def sync_roadmap(roadmap_path: Path, *, dry_run: bool = False) -> dict[str, Any]
                     reasons.append(f"{up_id}:NEEDS_REVALIDATION")
                 elif rec_sha and up_sha and rec_sha != up_sha:
                     reasons.append(f"{up_id}:SHA_CHANGED")
-            if reasons and (status in ACTIVE_REVALIDATION_STATUSES or any(":SHA_CHANGED" in r or ":NEEDS_REVALIDATION" in r for r in reasons)):
+            if reasons and status in ACTIVE_REVALIDATION_STATUSES:
                 entry["status"] = "NEEDS_REVALIDATION"
                 entry["invalidated_by"] = sorted(set(reasons))
                 invalidated.append(pr_id)
@@ -579,7 +603,9 @@ def record_run(
     target_ledger = ledger_path or (resolved_root / ".harness" / "ledger" / "runs.jsonl")
     rounds = 0
     defects_logged: list[dict[str, str]] = []
-    if verdict_path is not None and verdict_path.is_file():
+    if verdict_path is not None:
+        if not verdict_path.is_file():
+            raise FileNotFoundError(f"Verdict file not found: {verdict_path}")
         curr = _load_json(verdict_path)
         rounds = int(curr.get("round") or 1)
         for v in _load_verdict_history(verdict_path, curr, verdict_history) + [curr]:
@@ -634,14 +660,14 @@ def retrospect_ledger(
             "stalled_runs": 0, "cost_per_accepted_pr": {"tokens": None, "duration_sec": None}, "proposals": [],
         }
     records = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if last is not None and last > 0:
-        records = records[-last:]
+    if last is not None:
+        records = [] if last <= 0 else records[-last:]
     total = len(records)
     accepted = [r for r in records if r.get("outcome") in {"ACCEPTED", "MERGED"}]
     first_pass = [r for r in accepted if int(r.get("rounds") or 0) <= 1]
     stalled = [r for r in records if r.get("outcome") == "STALLED"]
-    token_vals = [float(r["tokens"]) for r in accepted if isinstance(r.get("tokens"), (int, float))]
-    dur_vals = [float(r["duration_sec"]) for r in accepted if isinstance(r.get("duration_sec"), (int, float))]
+    token_vals = [float(r["tokens"]) for r in accepted if isinstance(r.get("tokens"), (int, float)) and not isinstance(r.get("tokens"), bool)]
+    dur_vals = [float(r["duration_sec"]) for r in accepted if isinstance(r.get("duration_sec"), (int, float)) and not isinstance(r.get("duration_sec"), bool)]
 
     counts: Counter[tuple[str, str]] = Counter()
     for r in records:
