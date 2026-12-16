@@ -1,0 +1,14 @@
+{
+  "name": "dev-harness",
+  "displayName": "Self-Iterating Dev Harness",
+  "version": "1.0.0",
+  "description": "Reusable dual-loop AI development harness: deterministic PR gate, isolated worktree specs, selective roadmap invalidation, structured run ledger, and 4-tier Meta-PR retrospective.",
+  "author": {
+    "name": "atxinbao"
+  },
+  "suggestedPrompts": [
+    "Initialize the self-iterating dev harness in this project with /harness-init",
+    "Run a scoped PR through gate and independent review with /harness-run",
+    "Analyze runs.jsonl and propose a Meta-PR upgrade with /harness-retro"
+  ]
+}
