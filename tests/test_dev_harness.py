@@ -26,6 +26,70 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class DevHarnessPackageTests(unittest.TestCase):
+    def test_fresh_clone_routes_checks_by_changed_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "new"
+            root.mkdir()
+            _git(root, "init")
+            _git(root, "config", "user.email", "test@example.com")
+            _git(root, "config", "user.name", "Test")
+            for name in ("ui", "api"):
+                folder = root / "apps" / name
+                folder.mkdir(parents=True)
+                (folder / "package.json").write_text(json.dumps({"scripts": {"test": "exit 0"}}))
+            dev_harness.init_project(target=root)
+            policy = root / "dev-harness.json"
+            cfg = json.loads(policy.read_text())
+            self.assertEqual([r["cwd"] for r in cfg["check_rules"]], ["apps/api", "apps/ui"])
+            for rule in cfg["check_rules"]:
+                rule["commands"] = ["test -f marker"]
+            policy.write_text(json.dumps(cfg))
+            _git(root, "add", ".")
+            _git(root, "commit", "-m", "initialize project")
+            clone = Path(tmp) / "clone"
+            _git(root, "clone", "--quiet", str(root), str(clone))
+            _git(clone, "config", "user.email", "test@example.com")
+            _git(clone, "config", "user.name", "Test")
+            spec = dev_harness.create_spec(repo_root=clone, pr_id="P", title="change",
+                                           level="B", allowed_files=["apps/", "notes"])
+            def gate(*options):
+                proc = subprocess.run(["python3", "-B", "tools/dev_harness.py", "gate", "--spec",
+                                       spec["spec_path"], "--json", *options], cwd=clone,
+                                      capture_output=True, text=True)
+                result = json.loads(proc.stdout)
+                self.assertEqual(proc.returncode, 0 if result["ok"] else 1)
+                return result
+
+            (clone / "notes").touch()
+            _git(clone, "add", "notes")
+            _git(clone, "commit", "-m", "notes")
+            self.assertEqual(gate()["defects"][0]["code"], "NO_MATCHING_CHECKS")
+            (clone / "apps/ui/marker").touch()
+            _git(clone, "add", "apps/ui")
+            _git(clone, "commit", "-m", "ui")
+            self.assertEqual(gate()["status"], "CHECKS_PENDING")
+            passed = gate("--run-checks")
+            self.assertTrue(passed["ok"])
+            self.assertEqual([c["cwd"] for c in passed["checks"]], ["apps/ui"])
+            (clone / "apps/api/change").touch()
+            _git(clone, "add", "apps/api")
+            _git(clone, "commit", "-m", "api")
+            failed = gate("--run-checks")
+            self.assertEqual(failed["status"], "REJECTED")
+            self.assertEqual([c["status"] for c in failed["checks"]], ["failed", "pending"])
+
+    def test_empty_project_and_legacy_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_harness.init_project(target=root)
+            self.assertEqual(dev_harness._load_project_config(root)["check_rules"], [])
+            (root / "dev-harness.json").unlink()
+            legacy = root / ".harness/config.json"
+            legacy.parent.mkdir(exist_ok=True)
+            legacy.write_text(json.dumps({"required_commands": ["make verify"]}))
+            dev_harness.init_project(target=root)
+            self.assertEqual(dev_harness._load_project_config(root)["required_commands"], ["make verify"])
+
     def test_unknown_dependency_and_waiting_for_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "roadmap.json"
@@ -60,15 +124,15 @@ class DevHarnessPackageTests(unittest.TestCase):
             init_res = dev_harness.init_project(target=repo, name="sample-app")
             self.assertTrue(init_res["ok"])
             self.assertTrue((repo / "tools" / "dev_harness.py").is_file())
-            self.assertTrue((repo / ".harness" / "config.json").is_file())
+            self.assertTrue((repo / "dev-harness.json").is_file())
             self.assertTrue((repo / "AGENTS.md").is_file())
             self.assertTrue((repo / "docs" / "orchestrator-workflow.md").is_file())
 
-            cfg = json.loads((repo / ".harness" / "config.json").read_text(encoding="utf-8"))
+            cfg = json.loads((repo / "dev-harness.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["required_commands"], ["python3 -m pytest -q"])
             self.assertIn(".harness/", (repo / ".gitignore").read_text(encoding="utf-8"))
 
-            _git(repo, "add", "AGENTS.md", "docs/orchestrator-workflow.md", "tools/dev_harness.py", ".gitignore")
+            _git(repo, "add", "AGENTS.md", "docs/orchestrator-workflow.md", "tools/dev_harness.py", ".gitignore", "dev-harness.json")
             _git(repo, "commit", "-m", "chore: vendor dev-harness")
             base_sha = _git(repo, "rev-parse", "HEAD")
 
@@ -147,7 +211,7 @@ class DevHarnessPackageTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            config_path = repo / ".harness" / "config.json"
+            config_path = repo / "dev-harness.json"
             for command, run_checks, expected in [
                 ("exit 1", False, "CHECKS_PENDING"),
                 ("exit 1", True, "REJECTED"),
@@ -155,6 +219,14 @@ class DevHarnessPackageTests(unittest.TestCase):
             ]:
                 cfg["required_commands"] = [command]
                 config_path.write_text(json.dumps(cfg))
+                _git(repo, "add", "dev-harness.json")
+                _git(repo, "commit", "--allow-empty", "-m", "configure checks")
+                payload = json.loads(v2_pass.read_text())
+                payload["head_sha"] = _git(repo, "rev-parse", "HEAD")
+                v2_pass.write_text(json.dumps(payload))
+                policy_spec = json.loads(spec_path.read_text())
+                policy_spec.update(allowed_files=["src/app.py", "dev-harness.json"], owner_redline_approved=True)
+                spec_path.write_text(json.dumps(policy_spec))
                 res_pass = dev_harness.evaluate_gate(
                     spec_path=spec_path, verdict_path=v2_pass, repo_root=repo, run_checks=run_checks
                 )

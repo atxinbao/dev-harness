@@ -17,7 +17,7 @@
 | **C 级** | 核心架构、持久化 Schema、资金/精度计算、安全/认证/权限或门禁治理变更 | **全新只读独立盲审**（`P0=0, P1=0, P2=0`，绑定精确 `head_sha`）+ `dev-harness gate --run-checks` |
 
 ## 三、开发与验证命令
-- 配置文件见 `.harness/config.json`，双环协作流程见 [orchestrator-workflow.md](docs/orchestrator-workflow.md)。
+- 配置文件见 `dev-harness.json`，双环协作流程见 [orchestrator-workflow.md](docs/orchestrator-workflow.md)。
 - 本地门禁统一入口：
   - `python3 tools/dev_harness.py gate --spec <spec.json> [--verdict <verdict.json>] --run-checks`
 - 合并后更新运行账本并同步路线图：

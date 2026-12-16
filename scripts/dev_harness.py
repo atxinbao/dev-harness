@@ -7,6 +7,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -99,7 +100,7 @@ def _detect_stack_commands(target: Path) -> list[str]:
             text += reqs.read_text(encoding="utf-8", errors="ignore")
         if "pytest" in text.lower():
             commands.append("python3 -m pytest -q")
-        elif (target / "tests").is_dir():
+        elif any((target / "tests").glob("test*.py")):
             commands.append("python3 -m unittest discover -s tests")
 
     pkg_json = target / "package.json"
@@ -118,6 +119,55 @@ def _detect_stack_commands(target: Path) -> list[str]:
     if (target / "go.mod").is_file():
         commands.append("go test ./...")
     return commands
+
+
+def _discover_rules(root: Path) -> list[dict[str, Any]]:
+    rules = []
+    ignored = {"node_modules", "target", "build", "dist", "vendor", "Pods", "venv", "__pycache__"}
+    for dirname, dirs, files in os.walk(root):
+        directory = Path(dirname)
+        relative = directory.relative_to(root)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ignored
+                         and not (directory / d).is_symlink()) if len(relative.parts) < 3 else []
+        if not relative.parts or not set(files).intersection(
+            {"Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "go.mod"}
+        ):
+            continue
+        commands = _detect_stack_commands(directory)
+        if commands:
+            cwd = relative.as_posix()
+            rules.append({"paths": [cwd + "/"], "cwd": cwd, "commands": commands})
+    return rules
+
+
+def _check_plan(root: Path, cfg: dict[str, Any], changes: list[str]) -> list[dict[str, Any]]:
+    rules = cfg.get("check_rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("check_rules must be a list")
+    plan: dict[tuple[str, str], dict[str, Any]] = {}
+    for index, rule in enumerate([{"cwd": ".", "commands": cfg.get("required_commands", [])}] + rules):
+        if not isinstance(rule, dict):
+            raise ValueError("check rule must be an object")
+        paths = rule.get("paths")
+        if paths is None and index > 0:
+            raise ValueError("check rule requires paths")
+        if paths is not None:
+            if not isinstance(paths, list) or not paths:
+                raise ValueError("paths must be a non-empty list")
+            paths = [_normalize_rel_path(path, allow_dir_prefix=True) for path in paths]
+        commands = rule.get("commands")
+        if not isinstance(commands, list) or any(not isinstance(cmd, str) or not cmd.strip() for cmd in commands):
+            raise ValueError("commands must be a list of non-empty strings")
+        cwd = _normalize_rel_path(rule.get("cwd", "."))
+        if paths is not None and not any(_matches_allowed(path, paths) for path in changes):
+            continue
+        directory = (root / cwd).resolve()
+        if not directory.is_relative_to(root) or not directory.is_dir():
+            raise ValueError(f"Invalid check directory: {cwd}")
+        for cmd in commands:
+            check = plan.setdefault((cwd, cmd), {"cwd": cwd, "command": cmd, "status": "pending", "rules": []})
+            check["rules"].append("global" if paths is None else paths)
+    return list(plan.values())
 
 
 def _append_gitignore_entries(target: Path, entries: Sequence[str]) -> bool:
@@ -158,7 +208,8 @@ def init_project(
     else:
         skipped.append("tools/dev_harness.py")
 
-    cfg_path = target / ".harness" / "config.json"
+    cfg_path = target / "dev-harness.json"
+    legacy = target / ".harness" / "config.json"
     if force or not cfg_path.exists():
         cfg = {
             "project_name": project_name,
@@ -168,11 +219,15 @@ def init_project(
             "doc_line_caps": {"AGENTS.md": 300},
             "forbidden_diff_regexes": [],
             "required_commands": _detect_stack_commands(target),
+            "check_rules": _discover_rules(target),
         }
+        if legacy.is_file() and not force:
+            cfg = _load_json(legacy)
+            cfg.setdefault("allow_no_checks", not cfg.get("required_commands") and not cfg.get("check_rules"))
         _atomic_write_text(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-        created.append(".harness/config.json")
+        created.append("dev-harness.json")
     else:
-        skipped.append(".harness/config.json")
+        skipped.append("dev-harness.json")
 
     agents_tmpl = pkg / "templates" / "AGENTS.md.tmpl"
     agents_src = agents_tmpl.read_text(encoding="utf-8") if agents_tmpl.is_file() else "# AGENTS.md\n"
@@ -245,7 +300,9 @@ def create_spec(
 
 
 def _load_project_config(repo_root: Path) -> dict[str, Any]:
-    cfg_path = repo_root / ".harness" / "config.json"
+    cfg_path = repo_root / "dev-harness.json"
+    if not cfg_path.is_file():
+        cfg_path = repo_root / ".harness" / "config.json"
     if cfg_path.is_file():
         return _load_json(cfg_path)
     return {
@@ -405,7 +462,7 @@ def evaluate_gate(
         redlines.append("redline_flags.touches_auth_or_governance_admission=true")
     if flags.get("touches_live_runtime_or_deploy") is True:
         redlines.append("redline_flags.touches_live_runtime_or_deploy=true")
-    redline_patterns = tuple(cfg.get("redline_paths") or ())
+    redline_patterns = ("dev-harness.json", *tuple(cfg.get("redline_paths") or ()))
     redline_hits = [p for p in changed_files if _matches_allowed(p, redline_patterns)]
     if redline_hits:
         redlines.append("redline_paths:" + ",".join(redline_hits))
@@ -427,10 +484,17 @@ def evaluate_gate(
             "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "defects": defects,
         }
 
-    if run_checks:
-        for cmd in cfg.get("required_commands") or []:
-            rc_c, out_c, err_c = _run_cmd(resolved_root, ["sh", "-c", str(cmd)])
-            if rc_c != 0:
+    try:
+        checks = _check_plan(resolved_root, cfg, changed_files)
+    except ValueError as exc:
+        return {"ok": False, "status": "BLOCKED", "route_to": "ARCHITECT",
+                "defects": [{"code": "INVALID_CHECK_RULE", "detail": str(exc)}]}
+    if run_checks and not defects:
+        for check in checks:
+            cmd = check["command"]
+            rc_c, out_c, err_c = _run_cmd(resolved_root / check["cwd"], ["sh", "-c", cmd])
+            check["status"] = "failed" if rc_c else "passed"
+            if rc_c:
                 defects.append({"code": "CHECK_COMMAND_FAILED", "detail": f"{cmd} (rc={rc_c}): {(err_c or out_c).strip()[:240]}"})
                 break
 
@@ -438,16 +502,19 @@ def evaluate_gate(
         return {
             "ok": False, "status": "REJECTED", "route_to": "DEVELOPER",
             "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "defects": defects,
+            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "checks": checks, "defects": defects,
         }
 
-    pending_checks = bool(cfg.get("required_commands")) and not run_checks
+    if not checks and (resolved_root / "dev-harness.json").is_file() and cfg.get("allow_no_checks") is not True:
+        return {"ok": False, "status": "BLOCKED", "route_to": "ARCHITECT", "checks": [],
+                "defects": [{"code": "NO_MATCHING_CHECKS", "detail": "Configure checks for these changes"}]}
+    pending_checks = bool(checks) and not run_checks
     success = {
         "ok": not pending_checks,
         "status": "CHECKS_PENDING" if pending_checks else "ACCEPTED",
         "route_to": "DEVELOPER" if pending_checks else None,
         "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-        "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files,
+        "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "checks": checks,
         "defects": [],
     }
     if review_level != "C":
@@ -457,7 +524,7 @@ def evaluate_gate(
         return {
             "ok": False, "status": "BLOCKED", "route_to": "REVIEWER",
             "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files,
+            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "checks": checks,
             "defects": [{"code": "MISSING_C_VERDICT", "detail": "C-level PR requires verdict JSON"}],
         }
 
@@ -491,7 +558,7 @@ def evaluate_gate(
         return {
             "ok": False, "status": "BLOCKED", "route_to": "REVIEWER",
             "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "defects": defects,
+            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "checks": checks, "defects": defects,
         }
 
     verdict_status = str(verdict.get("verdict") or "").strip().upper()
@@ -503,7 +570,7 @@ def evaluate_gate(
                 "ok": False, "status": "EXHAUSTED", "route_to": "OWNER",
                 "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
                 "round": current_round, "base_sha": base_sha, "head_sha": head_sha,
-                "changed_files": changed_files,
+                "changed_files": changed_files, "checks": checks,
                 "defects": [{"code": "REVIEW_ROUNDS_EXHAUSTED", "detail": f"round={current_round}, blocking={len(blocking)}"}],
             }
         if verdict_status == "DESIGN_REJECTED" or any(str(i.get("route_to") or "").upper() == "ARCHITECT" for i in blocking):
@@ -511,7 +578,7 @@ def evaluate_gate(
                 "ok": False, "status": "BLOCKED", "route_to": "ARCHITECT",
                 "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
                 "round": current_round, "base_sha": base_sha, "head_sha": head_sha,
-                "changed_files": changed_files,
+                "changed_files": changed_files, "checks": checks,
                 "defects": [{"code": "DESIGN_OR_CONTRACT_DEFECT", "detail": f"blocking={len(blocking)}"}],
             }
         if current_round >= 2 and history and blocking:
@@ -525,14 +592,14 @@ def evaluate_gate(
                     "ok": False, "status": "STALLED", "route_to": "ARCHITECT",
                     "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
                     "round": current_round, "base_sha": base_sha, "head_sha": head_sha,
-                    "changed_files": changed_files,
+                    "changed_files": changed_files, "checks": checks,
                     "defects": [{"code": "STALLED_IDENTICAL_OR_NON_DECREASING_DEFECTS", "detail": f"round={current_round}"}],
                 }
         return {
             "ok": False, "status": "REJECTED", "route_to": "DEVELOPER",
             "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
             "round": current_round, "base_sha": base_sha, "head_sha": head_sha,
-            "changed_files": changed_files,
+            "changed_files": changed_files, "checks": checks,
             "defects": [{"code": "CHANGES_REQUESTED", "detail": f"verdict={verdict_status}, blocking={len(blocking)}"}],
         }
 
