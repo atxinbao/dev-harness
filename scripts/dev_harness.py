@@ -441,12 +441,17 @@ def evaluate_gate(
             "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "defects": defects,
         }
 
+    pending_checks = bool(cfg.get("required_commands")) and not run_checks
+    success = {
+        "ok": not pending_checks,
+        "status": "CHECKS_PENDING" if pending_checks else "ACCEPTED",
+        "route_to": "DEVELOPER" if pending_checks else None,
+        "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
+        "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files,
+        "defects": [],
+    }
     if review_level != "C":
-        return {
-            "ok": True, "status": "ACCEPTED", "route_to": None,
-            "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-            "base_sha": base_sha, "head_sha": head_sha, "changed_files": changed_files, "defects": [],
-        }
+        return success
 
     if verdict_path is None or not verdict_path.is_file():
         return {
@@ -531,12 +536,7 @@ def evaluate_gate(
             "defects": [{"code": "CHANGES_REQUESTED", "detail": f"verdict={verdict_status}, blocking={len(blocking)}"}],
         }
 
-    return {
-        "ok": True, "status": "ACCEPTED", "route_to": None,
-        "pr_id": pr_id, "blueprint_id": blueprint_id, "review_level": review_level,
-        "round": current_round, "base_sha": base_sha, "head_sha": head_sha,
-        "changed_files": changed_files, "defects": [],
-    }
+    return {**success, "round": current_round}
 
 
 def sync_roadmap(roadmap_path: Path, *, dry_run: bool = False) -> dict[str, Any]:
@@ -546,6 +546,26 @@ def sync_roadmap(roadmap_path: Path, *, dry_run: bool = False) -> dict[str, Any]
     if not isinstance(prs, list):
         raise ValueError("roadmap_state.json missing 'prs' list")
     by_id = {str(e["pr_id"]): e for e in prs if isinstance(e, dict) and e.get("pr_id")}
+    missing = []
+    waiting = []
+    for pr_id, entry in by_id.items():
+        if str(entry.get("status") or "").upper() in {"MERGED", "ABANDONED"}:
+            continue
+        dependencies = entry.get("depends_on")
+        for dependency in dependencies if isinstance(dependencies, list) else []:
+            up_id = str(dependency)
+            upstream = by_id.get(up_id)
+            edge = {"pr_id": pr_id, "upstream": up_id}
+            if upstream is None:
+                missing.append(edge)
+            elif not (upstream.get("merge_sha") or upstream.get("head_sha")):
+                waiting.append(edge)
+
+    result = {"ok": not missing, "missing_dependencies": missing, "waiting_for_sha": waiting,
+              "invalidated_prs": [], "total_prs": len(prs), "dry_run": dry_run}
+    if missing:
+        return result
+
     invalidated: list[str] = []
     changed = True
     while changed:
@@ -579,7 +599,8 @@ def sync_roadmap(roadmap_path: Path, *, dry_run: bool = False) -> dict[str, Any]
                 changed = True
     if invalidated and not dry_run:
         _atomic_write_text(roadmap_path, json.dumps(roadmap, ensure_ascii=False, indent=2) + "\n")
-    return {"ok": True, "invalidated_prs": invalidated, "total_prs": len(prs), "dry_run": dry_run}
+    result["invalidated_prs"] = invalidated
+    return result
 
 
 def record_run(
@@ -792,8 +813,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if res["ok"] else 1
     if args.command == "sync-roadmap":
         res = sync_roadmap(args.roadmap, dry_run=args.dry_run)
-        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"invalidated={len(res['invalidated_prs'])}")
-        return 0
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"invalidated={len(res['invalidated_prs'])}")
+            for field in ("missing_dependencies", "waiting_for_sha"):
+                for edge in res[field]:
+                    print(f"{field}: {edge['pr_id']} -> {edge['upstream']}")
+        return 0 if res["ok"] else 1
     if args.command == "record":
         res = record_run(
             spec_path=args.spec, outcome=args.outcome, verdict_path=args.verdict,

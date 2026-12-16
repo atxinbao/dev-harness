@@ -55,6 +55,10 @@ dev-harness retro --ledger .harness/ledger/runs.jsonl --min-repeat 2
 
 ---
 
+项目配置了必跑命令时，省略 `--run-checks` 的预检即使其余条件通过，也返回 `CHECKS_PENDING` 和非零退出码。
+
+同步路线图时，活动 PR 引用不存在的上游会返回 `missing_dependencies`、以非零码退出，并保留原路线图。已登记但尚无提交 SHA 的上游列在 `waiting_for_sha`，同步命令可以成功；调度方应等该上游就绪后再派发依赖任务。
+
 ## 仓库结构
 
 ```text

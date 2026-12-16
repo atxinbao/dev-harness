@@ -26,6 +26,24 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class DevHarnessPackageTests(unittest.TestCase):
+    def test_unknown_dependency_and_waiting_for_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "roadmap.json"
+            upstream = {"pr_id": "A", "status": "PLANNED"}
+            downstream = {"pr_id": "B", "status": "READY", "depends_on": ["A", "typo"]}
+            path.write_text(json.dumps({"prs": [upstream, downstream]}))
+            before = path.read_bytes()
+            result = dev_harness.sync_roadmap(path)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["missing_dependencies"], [{"pr_id": "B", "upstream": "typo"}])
+            self.assertEqual(before, path.read_bytes())
+            downstream["depends_on"] = ["A"]
+            path.write_text(json.dumps({"prs": [upstream, downstream]}))
+            result = dev_harness.sync_roadmap(path)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["waiting_for_sha"], [{"pr_id": "B", "upstream": "A"}])
+            self.assertEqual(result["invalidated_prs"], [])
+
     def test_end_to_end_init_spec_gate_sync_record_and_retro(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "sample-app"
@@ -129,9 +147,30 @@ class DevHarnessPackageTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            res_pass = dev_harness.evaluate_gate(spec_path=spec_path, verdict_path=v2_pass, repo_root=repo)
+            config_path = repo / ".harness" / "config.json"
+            for command, run_checks, expected in [
+                ("exit 1", False, "CHECKS_PENDING"),
+                ("exit 1", True, "REJECTED"),
+                ("exit 0", True, "ACCEPTED"),
+            ]:
+                cfg["required_commands"] = [command]
+                config_path.write_text(json.dumps(cfg))
+                res_pass = dev_harness.evaluate_gate(
+                    spec_path=spec_path, verdict_path=v2_pass, repo_root=repo, run_checks=run_checks
+                )
+                self.assertEqual(res_pass["status"], expected)
+                self.assertEqual(res_pass["ok"], expected == "ACCEPTED")
             self.assertTrue(res_pass["ok"])
             self.assertEqual(res_pass["status"], "ACCEPTED")
+
+            spec = json.loads(spec_path.read_text())
+            for level in ("A", "B"):
+                spec["review_level"] = level
+                preflight_spec = spec_path.with_name(f"preflight-{level}.json")
+                preflight_spec.write_text(json.dumps(spec))
+                pending = dev_harness.evaluate_gate(spec_path=preflight_spec, repo_root=repo)
+                self.assertFalse(pending["ok"])
+                self.assertEqual(pending["status"], "CHECKS_PENDING")
 
             dev_harness.record_run(spec_path=spec_path, outcome="STALLED", verdict_path=v1, repo_root=repo, tokens=900, duration_sec=20.0)
             dev_harness.record_run(spec_path=spec_path, outcome="MERGED", verdict_path=v2_pass, verdict_history=[str(v1)], repo_root=repo, tokens=1100, duration_sec=25.0)
